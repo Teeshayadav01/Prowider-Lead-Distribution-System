@@ -1,0 +1,137 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+model Service {
+  id Int @id
+  name String @unique
+  providers ProviderService[]
+  leads Lead[]
+  cursor Rotation?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+model Provider {
+  id Int @id
+  name String @unique
+  email String
+  active Boolean @default(true)
+  monthlyQuota Int @default(10)
+  services ProviderService[]
+  assignments LeadAssignment[]
+  quotas MonthlyQuota[]
+  subscriptions Subscription[]
+  notifications Notification[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+model ProviderService {
+  providerId Int
+  serviceId Int
+  provider Provider @relation(fields: [providerId], references: [id])
+  service Service @relation(fields: [serviceId], references: [id])
+  createdAt DateTime @default(now())
+  @@id([providerId, serviceId])
+}
+model Rotation {
+  serviceId Int @id
+  lastProviderId Int @default(0)
+  service Service @relation(fields: [serviceId], references: [id])
+  updatedAt DateTime @updatedAt
+}
+model MonthlyQuota {
+  providerId Int
+  month String
+  used Int @default(0)
+  provider Provider @relation(fields: [providerId], references: [id])
+  updatedAt DateTime @updatedAt
+  @@id([providerId, month])
+}
+model Lead {
+  id String @id @default(cuid())
+  customerName String
+  mobileNumber String
+  city String
+  description String
+  serviceId Int
+  service Service @relation(fields: [serviceId], references: [id])
+  status String @default("PENDING_ALLOCATION")
+  pendingReason String?
+  assignments LeadAssignment[]
+  history AllocationHistory[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([mobileNumber, serviceId])
+  @@index([status, createdAt])
+}
+model LeadAssignment {
+  id String @id @default(cuid())
+  leadId String
+  providerId Int
+  lead Lead @relation(fields: [leadId], references: [id])
+  provider Provider @relation(fields: [providerId], references: [id])
+  notification Notification?
+  createdAt DateTime @default(now())
+  @@unique([leadId, providerId])
+  @@index([providerId, createdAt])
+}
+model AllocationHistory {
+  id String @id @default(cuid())
+  leadId String
+  lead Lead @relation(fields: [leadId], references: [id])
+  outcome String
+  reason String?
+  createdAt DateTime @default(now())
+  @@index([leadId])
+}
+model Subscription {
+  id String @id @default(cuid())
+  providerId Int
+  provider Provider @relation(fields: [providerId], references: [id])
+  status String @default("PENDING")
+  payments Payment[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+model Payment {
+  id String @id @default(cuid())
+  reference String @unique @default(cuid())
+  subscriptionId String
+  subscription Subscription @relation(fields: [subscriptionId], references: [id])
+  status String @default("PENDING")
+  events PaymentEvent[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+model PaymentEvent {
+  id String @id
+  paymentId String
+  payment Payment @relation(fields: [paymentId], references: [id])
+  outcome String
+  createdAt DateTime @default(now())
+}
+model Notification {
+  id String @id @default(cuid())
+  assignmentId String @unique
+  assignment LeadAssignment @relation(fields: [assignmentId], references: [id])
+  providerId Int
+  provider Provider @relation(fields: [providerId], references: [id])
+  status String @default("PENDING")
+  attempts Int @default(0)
+  error String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([status])
+}
+model User {
+  id String @id @default(cuid())
+  email String @unique
+  passwordHash String
+  role String @default("TESTER")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
