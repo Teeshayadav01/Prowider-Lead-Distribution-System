@@ -18,19 +18,7 @@ The browser submits enquiries to the API. The allocation service writes the lead
 6. Run `npm run dev` and open [the local application](http://localhost:3000).
 7. Sign in at `/login` to access `/dashboard` and `/test-tools`. The public form is at `/request-service`.
 
-## Environment
-
-| Variable | Purpose |
-| --- | --- |
-| DATABASE_URL | PostgreSQL application connection |
-| DIRECT_URL | Direct PostgreSQL connection for Prisma migrations |
-| SESSION_SECRET | JWT signing secret, at least 32 characters |
-| WEBHOOK_SECRET | HMAC secret shared with the payment sender |
-| ADMIN_EMAIL, ADMIN_PASSWORD | Initial staff account used by the seed |
-| NOTIFICATION_MODE | Set to development for simulated delivery, otherwise SMTP is required |
-| SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM | SMTP transport settings |
-
-Keep secrets out of source control. Use development notification mode only for testing. Seed provider email addresses are examples and must be replaced before using SMTP.
+Keep secrets out of source control. Use development notification mode only for testing. Seed provider email addresses are examples and must be replaced before using SMTP. The production variable checklist is below.
 
 ## Database and allocation
 
@@ -91,11 +79,15 @@ Deployment requires explicit approval. The build generates Prisma Client and bui
 
 1. Create a Neon project or Supabase project. Create separate production and preview/test databases.
 2. Copy the pooled application connection string into `DATABASE_URL` and the direct connection string for the **same database** into `DIRECT_URL`. Keep the provider's TLS parameters. Use the provider's Prisma-compatible pooling settings.
-3. In a trusted terminal or protected CI environment, securely supply the production URLs and seed credentials. Confirm the database identity and take a backup if it already contains data.
+3. In a trusted terminal or protected CI environment, securely supply the production URLs and seed credentials. Confirm the database identity and take a backup if it already contains data. Keep credentials out of shell history and logs.
 4. After approval, run `npm ci`, `npm run build`, `npm run db:migrate` and `npm run db:seed`. The migration command applies checked-in migrations. The seed creates the three services, eight providers and initial staff account without replacing existing passwords.
-5. Replace the example provider email addresses with real addresses through a trusted database administration process before enabling SMTP.
+5. Replace the example provider email addresses with real addresses through a trusted database administration process before enabling SMTP. The seed writes services and providers before validating admin credentials; verify both admin variables before running it. Review its upserts against any existing data first.
 
 ### Configure Vercel
+
+Use the Production environment for production secrets and a separate database for Preview and Development. Set the variables in the table below in Vercel before building. Set `TEST_TOOLS_ENABLED=false` explicitly and `NOTIFICATION_MODE=smtp` for production. Configure the SMTP sender and credentials before accepting traffic. Seed-only variables can be supplied securely to the operator running the seed without adding them to the application environment.
+
+The Node.js API route uses Prisma's PostgreSQL connection and Next.js `after()` for best-effort notification delivery. Configure monitoring and an authenticated retry process for the outbox. A function can time out or stop before delivery finishes.
 
 1. After approval, publish the repository and import it into Vercel. Select Node.js 22 or newer and the Next.js preset.
 2. Set the environment variables below in the intended environment before deploying. Use distinct values and databases for previews.
