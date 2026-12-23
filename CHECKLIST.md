@@ -10,5 +10,10 @@
 - [x] PostgreSQL integration tests for concurrency, allocation, payments and notifications
 - [x] Responsive UI and documentation
 - [x] Deployment setup instructions
-- [ ] Publish GitHub repository and deploy to managed PostgreSQL and Vercel
-- [ ] Verify public deployment
+- [x] Publish GitHub repository
+- [x] Deploy a publicly reachable Vercel site
+- [x] Verify public home, login and enquiry pages load
+- [ ] Verify the deployed commit and production environment settings in Vercel
+- [ ] Independently verify production database connectivity and provider records
+- [ ] Verify authenticated dashboard, polling and evaluator access in an authorized session
+- [ ] Verify test-tools workflows in an isolated evaluation environment

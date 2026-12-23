@@ -8,15 +8,41 @@ Next.js App Router and React provide the responsive interface and Node.js route 
 
 The browser submits enquiries to the API. The allocation service writes the lead, assignments, quota counters, rotation cursor, history and notification outbox records in a single PostgreSQL transaction. The dashboard polls its authenticated API every four seconds. All durable state is stored in PostgreSQL.
 
+## Project structure
+
+```text
+app/                            Pages and API route handlers
+  api/[...path]/route.js         HTTP endpoints
+  dashboard/                    Protected provider dashboard
+  login/                        Staff sign-in
+  request-service/              Public enquiry form
+  test-tools/                   Protected, opt-in test panel
+components/                     Client-side forms, dashboard and test controls
+lib/                            Allocation, authentication, payments and delivery
+prisma/
+  schema.prisma                PostgreSQL data model
+  migrations/                  Ordered database migrations
+  seed.js                      Initial services, providers and admin
+tests/integration.test.js       Disposable-database integration tests
+TECHNICAL.md                    Database and transaction design
+CHECKLIST.md                    Assignment and deployment checklist
+```
+
 ## Local setup
 
 1. Install Node.js 22 or newer and PostgreSQL.
 2. Run `npm ci`.
 3. Copy `.env.example` to `.env`. Create a PostgreSQL database and set both database URLs. Use a direct connection for migrations and a pooled URL for application traffic where available.
-4. Generate distinct random secrets of at least 32 characters for sessions and webhooks. Set an admin email and a password of at least 12 characters.
+4. Generate distinct random secrets of at least 32 characters for sessions, webhooks and rate limiting. Set an admin email and a password of at least 12 characters.
 5. Run `npm run db:migrate`, then `npm run db:seed`. The seed is idempotent and preserves existing credentials.
 6. Run `npm run dev` and open [the local application](http://localhost:3000).
-7. Sign in at `/login` to access `/dashboard` and `/test-tools`. The public form is at `/request-service`.
+7. Sign in at `/login` with the seeded admin account to access `/dashboard`. The public form is at `/request-service`. The test panel at `/test-tools` also requires explicit enablement in an isolated test environment.
+
+## Staff access
+
+The login form establishes a signed, HTTP-only session cookie. The dashboard and its API require an ADMIN or TESTER account. The seed creates an ADMIN on a fresh database; an existing account with the same email retains its password and role. Share evaluator access through a private, approved channel.
+
+When `TEST_TOOLS_ENABLED` is absent or false, `/test-tools` returns 404. Its `/api/ops` endpoints require a staff session and return 404 to authenticated staff when disabled. Enable the panel only with a separate test database. Its simulations and generated enquiries persist data. Keep it disabled in production.
 
 Keep secrets out of source control. Use development notification mode only for testing. Seed provider email addresses are examples and must be replaced before using SMTP. The production variable checklist is below.
 
@@ -48,22 +74,80 @@ Testing tools are disabled by default. Set `TEST_TOOLS_ENABLED=true` only in an 
 
 ## API
 
-| Method and path | Access | Purpose |
-| --- | --- | --- |
-| POST /api/leads | Public | Submit customerName, mobileNumber, city, serviceId and description |
-| POST /api/login | Public | Sign in with email and password |
-| POST /api/logout | Staff | Clear session |
-| GET /api/dashboard | Staff | Provider data with search, service and page query parameters |
-| POST /api/subscribe | Staff | Create pending payment for providerId |
-| POST /api/webhook/payment-success | HMAC | Process signed payment event |
-| GET /api/ops | Staff | Quotas, pending leads and outbox status |
-| POST /api/ops/retry-allocation | Staff | Retry a pending lead by id |
-| POST /api/ops/notifications | Staff | Retry notifications, optionally simulate failure |
-| POST /api/notifications/retry | Admin | Schedule up to three notification retries |
-| POST /api/ops/notification-failure | Staff | Create a test enquiry and simulate its notification failure |
-| POST /api/ops/payment | Staff | Simulate SUCCESS, FAILED, DUPLICATE or INVALID for providerId |
+Routes are implemented in `app/api/[...path]/route.js`. POST bodies are JSON unless noted. Staff endpoints require the session cookie issued by login. Browser POSTs with an Origin header must match the request host, except the signed webhook. Examples below use synthetic data.
 
-Duplicate enquiries return HTTP 409. Validation errors return 400. Unauthorized staff requests return 401. The test tools generate real concurrent HTTP requests and persist test data.
+| Method and endpoint | Access | Request and successful response |
+| --- | --- | --- |
+| POST `/api/leads` | Public | Enquiry body below. 201 with `id` and `status`, plus `reason` when pending. |
+| POST `/api/login` | Public | `{"email":"staff@example.com","password":"<password>"}`. 200 `{"ok":true}` and session cookie. |
+| POST `/api/logout` | Staff | Send `{}`. 200 `{"ok":true}` and clears the cookie. |
+| GET `/api/dashboard` | Staff | Optional `search`, `service` (1–3), `page` (positive integer). 200 with `providers`, `total`, `page` and UTC `month`. Four providers per page. |
+| POST `/api/subscribe` | Staff | `{"providerId":1}`. 201 with `subscriptionId`, `reference` and `status` set to PENDING. |
+| POST `/api/webhook/payment-success` | HMAC | Signed event below. 200 with `duplicate` and `status`. |
+| POST `/api/notifications/retry` | ADMIN | Send `{}`. 202 `{"status":"Retry scheduled"}`. Schedules up to three pending or failed deliveries. |
+| GET `/api/ops` | Staff + test tools | 200 with `providers`, `pending` and `notifications`. |
+| POST `/api/ops/retry-allocation` | Staff + test tools | `{"id":"<lead-id>"}`. 200 with lead `id`, `status` and optional `reason`. |
+| POST `/api/ops/notifications` | Staff + test tools | `{}` or `{"simulateFailure":true}`. 200 with `results` containing delivery IDs and statuses. |
+| POST `/api/ops/notification-failure` | Staff + test tools | `{"serviceId":1}`. 200 with `lead` and `results`. Creates a real test enquiry. |
+| POST `/api/ops/payment` | Staff + test tools | `{"providerId":1,"mode":"SUCCESS"}`. Modes are SUCCESS, FAILED, DUPLICATE and INVALID. 200 with simulation results and reference. Creates a pending subscription even for INVALID. |
+
+### Enquiries
+
+```json
+{"customerName":"Sample Customer","mobileNumber":"9876543210","city":"Pune","serviceId":1,"description":"Request for service"}
+```
+
+The server trims text, requires names and cities of 2–100 characters, a 10-digit mobile beginning with 6–9, a service ID from 1 to 3 and a description of 5–2000 characters. Service IDs can be numeric form strings.
+
+Example allocation response
+
+```json
+{"id":"<lead-id>","status":"ALLOCATED"}
+```
+
+An unavailable mandatory provider or insufficient optional capacity produces `PENDING_ALLOCATION` with a reason and no assignments. The same mobile may submit different services. A repeated mobile/service pair returns 409.
+
+### Dashboard and payment examples
+
+`GET /api/dashboard?service=1&page=1&search=Pune` returns a page of provider records, including services, current-month quotas and assignments with lead details. Search matches provider names or associated customer names, mobile numbers and cities.
+
+Send a webhook JSON body such as
+
+```json
+{"eventId":"<unique-event-id>","reference":"<payment-reference>","outcome":"SUCCESS"}
+```
+
+Sign the exact raw body with HMAC-SHA256 using `WEBHOOK_SECRET` and send its hexadecimal digest in `x-webhook-signature`. Outcomes are SUCCESS or FAILED. A matching repeated event returns `duplicate:true` without resetting quota again. A successful event activates the subscription and resets the provider's current quota in the same transaction. Failure records the event without activation.
+
+Example response to a newly processed successful event
+
+```json
+{"duplicate":false,"status":"SUCCESS"}
+```
+
+Subscription and simulation requests require an integer provider ID from 1 to 8. Webhook event IDs and references must be nonempty strings of at most 120 characters. For test notification failures, `serviceId` must be an integer from 1 to 3. The allocation retry accepts a nonempty lead ID.
+
+### Errors and access
+
+| Status | Meaning |
+| --- | --- |
+| 400 | Invalid JSON or request fields. Validation responses may include `fields`. |
+| 401 | Missing or invalid staff session, invalid login credentials or invalid webhook signature. |
+| 403 | Mismatched browser origin or insufficient role for admin notification retry. |
+| 404 | Unknown route or test operations disabled for an authenticated staff user. |
+| 409 | Unique constraint conflict, normally a duplicate mobile/service enquiry. |
+| 429 | Enquiry or login rate limit exceeded; see `Retry-After`. |
+| 500 | Unexpected processing failure, including database or configuration errors. |
+
+Example error response for a duplicate enquiry
+
+```json
+{"error":"This mobile number has already submitted an enquiry for this service."}
+```
+
+Test operations require ADMIN or TESTER and `TEST_TOOLS_ENABLED=true`. They write to the connected database. Use an isolated environment for demonstrations.
+
+Login requires a valid email and a password of 1–200 characters. Invalid credentials return 401. Notification retries through the test endpoint run synchronously; the ADMIN retry endpoint schedules delivery after the response.
 
 ## Tests
 
@@ -73,7 +157,9 @@ The integration suite covers authentication, duplicate submission, all service r
 
 ## Deployment
 
-Deployment requires explicit approval. The build generates Prisma Client and builds Next.js. It does not run migrations or seed the database. The included `vercel.json` selects the Next.js framework and build command.
+The public deployment is available at [Prowider](https://prowider-lead-distribution-system-ten.vercel.app/). The source is published on [GitHub](https://github.com/Teeshayadav01/Prowider-Lead-Distribution-System). The deployed commit and authenticated production workflows require separate verification.
+
+The build generates Prisma Client and builds Next.js. It does not run migrations or seed the database. The included `vercel.json` selects the Next.js framework and build command.
 
 ### Prepare PostgreSQL
 
@@ -89,11 +175,11 @@ Use the Production environment for production secrets and a separate database fo
 
 The Node.js API route uses Prisma's PostgreSQL connection and Next.js `after()` for best-effort notification delivery. Configure monitoring and an authenticated retry process for the outbox. A function can time out or stop before delivery finishes.
 
-1. After approval, publish the repository and import it into Vercel. Select Node.js 22 or newer and the Next.js preset.
+1. For a new deployment, import the repository into Vercel. Select Node.js 22 or newer and the Next.js preset.
 2. Set the environment variables below in the intended environment before deploying. Use distinct values and databases for previews.
 3. Confirm the build command is `npm run build`. Do not add migrations or seeding to the build command.
 4. Deploy only after the database setup and review are complete. Verify login, a public enquiry, allocation, dashboard polling and a signed test webhook in an appropriate test environment.
-5. Configure monitoring and an operational process for failed notification retries. The testing panel provides manual retries.
+5. Configure monitoring and an operational process for failed notification retries. An ADMIN can use `POST /api/notifications/retry`. The test panel provides additional controls only in an isolated, enabled environment.
 
 ### Environment variables
 
@@ -130,10 +216,10 @@ Use secret management for all credentials. Do not commit `.env` files. Seed cred
 
 ## Submission links
 
-Live demo and GitHub links are pending account authorization. After deployment, append the verified URLs here.
-
-- Dashboard — `/dashboard`
-- Customer enquiry — `/request-service`
-- Testing tools — `/test-tools`
+- [Live demo](https://prowider-lead-distribution-system-ten.vercel.app/)
+- [GitHub repository](https://github.com/Teeshayadav01/Prowider-Lead-Distribution-System)
+- [Dashboard](https://prowider-lead-distribution-system-ten.vercel.app/dashboard) — staff sign-in required
+- [Customer enquiry](https://prowider-lead-distribution-system-ten.vercel.app/request-service)
+- Test tools — `/test-tools` is available only in an explicitly enabled test environment. The public deployment returned 404 during the read-only review.
 
 See [the technical explanation](TECHNICAL.md) and [requirements checklist](CHECKLIST.md).
