@@ -74,12 +74,52 @@ The integration suite covers authentication, duplicate submission, all service r
 
 ## Deployment
 
-1. Create a managed PostgreSQL database in Neon or Supabase. Obtain pooled and direct connection strings.
-2. Import the repository into Vercel with the Next.js framework preset and Node.js 22 or newer.
-3. Set DATABASE_URL, DIRECT_URL, SESSION_SECRET, WEBHOOK_SECRET and notification settings in Vercel. Supply admin seed variables securely when running the seed.
-4. Run `npm ci`, `npm run db:migrate` and `npm run db:seed` against the production database from a trusted environment. The build command is `npm run build`.
-5. Deploy and verify the public enquiry form, staff login, dashboard polling and test tools. Use the managed database's TLS settings.
-6. Replace example provider emails before enabling SMTP. Configure an external scheduled worker for unattended notification recovery.
+Deployment requires explicit approval. The build generates Prisma Client and builds Next.js. It does not run migrations or seed the database. The included `vercel.json` selects the Next.js framework and build command.
+
+### Prepare PostgreSQL
+
+1. Create a Neon project or Supabase project. Create separate production and preview/test databases.
+2. Copy the pooled application connection string into `DATABASE_URL` and the direct connection string for the **same database** into `DIRECT_URL`. Keep the provider's TLS parameters. Use the provider's Prisma-compatible pooling settings.
+3. In a trusted terminal or protected CI environment, securely supply the production URLs and seed credentials. Confirm the database identity and take a backup if it already contains data.
+4. After approval, run `npm ci`, `npm run build`, `npm run db:migrate` and `npm run db:seed`. The migration command applies checked-in migrations. The seed creates the three services, eight providers and initial staff account without replacing existing passwords.
+5. Replace the example provider email addresses with real addresses through a trusted database administration process before enabling SMTP.
+
+### Configure Vercel
+
+1. After approval, publish the repository and import it into Vercel. Select Node.js 22 or newer and the Next.js preset.
+2. Set the environment variables below in the intended environment before deploying. Use distinct values and databases for previews.
+3. Confirm the build command is `npm run build`. Do not add migrations or seeding to the build command.
+4. Deploy only after the database setup and review are complete. Verify login, a public enquiry, allocation, dashboard polling and a signed test webhook in an appropriate test environment.
+5. Configure monitoring and an operational process for failed notification retries. The testing panel provides manual retries.
+
+### Environment variables
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `DATABASE_URL` | Yes | PostgreSQL application URL, preferably pooled |
+| `DIRECT_URL` | Yes | Direct URL for the same database, used by Prisma migrations |
+| `SESSION_SECRET` | Yes | Random session signing secret, at least 32 characters |
+| `WEBHOOK_SECRET` | Yes | Separate random HMAC secret shared with the payment sender |
+| `ADMIN_EMAIL` | Seed only | Initial staff email |
+| `ADMIN_PASSWORD` | Seed only | Initial staff password, at least 12 characters |
+| `NOTIFICATION_MODE` | Yes | Use `development` only for simulation; use `smtp` for real delivery |
+| `SMTP_HOST` | For SMTP | Mail server hostname |
+| `SMTP_PORT` | For SMTP | Mail server port, typically 587 or 465 |
+| `SMTP_USER`, `SMTP_PASS` | If required by SMTP | Mail authentication credentials |
+| `SMTP_FROM` | For SMTP | Authorized sender address |
+
+Use secret management for all credentials. Do not commit `.env` files. Seed credentials need not remain in the application environment after seeding.
+
+### Deployment checklist
+
+- [ ] Review the code and local dependency changes, then approve publication.
+- [ ] Verify the production and preview database identities and backups.
+- [ ] Configure secrets and SMTP, and replace placeholder provider addresses.
+- [ ] Apply migrations and seed only after explicit approval.
+- [ ] Restrict access to staff testing tools. Their simulations modify the connected database.
+- [ ] Review rate limiting for public enquiry and login endpoints before public traffic.
+- [ ] Deploy and verify the actual URLs and dashboard updates.
+- [ ] Monitor errors and notification failures.
 
 ## Submission links
 
