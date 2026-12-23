@@ -96,4 +96,69 @@ test('dashboard reads newly allocated leads without a server restart',async()=>{
   assert(after.body.total>0);
   assert(after.body.providers.some(p=>p.assignments.some(a=>a.lead.id===r.body.id)));
 });
+test('test tools require an authorized role and explicit enablement',async()=>{
+  const disabled=process.env.TEST_DISABLED_BASE_URL;
+  assert(disabled,'Set TEST_DISABLED_BASE_URL to a second local server with test tools disabled');
+  assert.equal((await request('ops/payment',{providerId:1,mode:'SUCCESS'})).status,401);
+  const count=await db.payment.count();
+  for(const [path,data] of [['/api/ops',undefined],['/api/ops/payment',{providerId:1,mode:'SUCCESS'}],['/api/ops/retry-allocation',{id:'missing'}]]){
+    const r=await fetch(disabled+path,{method:data?'POST':'GET',headers:{cookie,...(data?{'content-type':'application/json'}:{})},body:data?JSON.stringify(data):undefined});
+    assert.equal(r.status,404);
+  }
+  assert.equal((await fetch(disabled+'/test-tools',{headers:{cookie},redirect:'manual'})).status,404);
+  assert.equal(await db.payment.count(),count);
+  const admin=await db.user.findUnique({where:{email:process.env.ADMIN_EMAIL.toLowerCase()}});
+  await db.user.create({data:{email:'customer-role@example.com',passwordHash:admin.passwordHash,role:'CUSTOMER'}});
+  assert.equal((await request('login',{email:'customer-role@example.com',password:process.env.ADMIN_PASSWORD})).status,401);
+});
+test('slow SMTP does not block enquiry response and failed delivery can be retried',async()=>{
+  const net=require('node:net');
+  const disabled=process.env.TEST_DISABLED_BASE_URL;
+  const port=Number(process.env.TEST_SMTP_PORT);
+  assert(port && disabled);
+  const server=net.createServer(socket=>{
+    const timer=setTimeout(()=>socket.end('421 Temporary failure'+String.fromCharCode(13,10)),4000);
+    socket.on('close',()=>clearTimeout(timer));
+    socket.on('error',()=>{});
+  });
+  await new Promise((resolve,reject)=>server.once('error',reject).listen(port,'127.0.0.1',resolve));
+  try {
+    const start=Date.now();
+    const r=await fetch(disabled+'/api/leads',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...input(1),customerName:'SMTP check'})});
+    const body=await r.json();
+    assert.equal(r.status,201);assert.equal(body.status,'ALLOCATED');
+    assert(Date.now()-start<3500,'Response waited for the delayed SMTP failure');
+    const where={assignment:{leadId:body.id}};
+    let rows=[];
+    for(let i=0;i<100;i++){
+      rows=await db.notification.findMany({where});
+      if(rows.length===3&&rows.every(n=>n.status==='FAILED'))break;
+      await new Promise(resolve=>setTimeout(resolve,150));
+    }
+    assert.equal(rows.length,3);assert(rows.every(n=>n.status==='FAILED'));
+    await request('ops/notifications',{},cookie);
+    rows=await db.notification.findMany({where});
+    assert(rows.every(n=>n.status==='SENT'));
+    assert.equal(await db.leadAssignment.count({where:{leadId:body.id}}),3);
+  } finally {server.close();}
+});
+test('production notification retry is restricted to admins',async()=>{
+  assert.equal((await request('notifications/retry',{})).status,401);
+  const admin=await db.user.findUnique({where:{email:process.env.ADMIN_EMAIL.toLowerCase()}});
+  await db.user.create({data:{email:'tester-role@example.com',passwordHash:admin.passwordHash,role:'TESTER'}});
+  const tester=await request('login',{email:'tester-role@example.com',password:process.env.ADMIN_PASSWORD});
+  assert.equal(tester.status,200);
+  assert.equal((await request('notifications/retry',{},tester.cookie)).status,403);
+  assert.equal((await request('notifications/retry',{},cookie)).status,202);
+});
+test('rate limits are shared across instances',async()=>{
+  const disabled=process.env.TEST_DISABLED_BASE_URL;
+  const responses=await Promise.all(Array.from({length:65},(_,i)=>fetch((i%2?base:disabled)+'/api/leads',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})));
+  assert(responses.every(r=>[400,429].includes(r.status)));
+  const blocked=responses.filter(r=>r.status===429);
+  assert(blocked.length>0);assert(blocked.every(r=>Number(r.headers.get('retry-after'))>0));
+  const attempts=await Promise.all(Array.from({length:12},(_,i)=>fetch((i%2?base:disabled)+'/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:'invalid@example.com',password:'invalid'})})));
+  assert(attempts.some(r=>r.status===429));
+  assert(attempts.every(r=>[401,429].includes(r.status)));
+});
 after(()=>db.$disconnect());

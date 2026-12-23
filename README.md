@@ -46,7 +46,17 @@ An authenticated staff member can create a pending subscription and payment usin
 
 ## Notifications
 
-Allocation creates one outbox record per assignment. Delivery is attempted after the transaction commits. SMTP errors mark the record failed and leave the lead intact. The testing panel can retry failed and pending notifications. Development mode records simulated delivery without sending email. For production, configure SMTP and schedule an authenticated retry worker if unattended recovery is needed.
+Allocation creates one outbox record per assignment. Next.js `after()` attempts delivery after the response, scoped to the new lead. SMTP errors mark the record failed and leave the lead intact. Concurrent workers claim records before sending and use a stable message ID. SMTP cannot guarantee exactly-once delivery after a crash between acceptance and recording success. Development mode simulates delivery without sending email.
+
+An ADMIN can request a retry of up to three pending or failed messages with `POST /api/notifications/retry` using their session. The test panel also provides retry controls when explicitly enabled. Interrupted sending claims become eligible again after five minutes. Monitor failures and arrange authenticated operational retries. Background work remains subject to the hosting function duration limit.
+
+## Request protection
+
+PostgreSQL stores atomic, expiring rate-limit counters shared across instances. Enquiries allow 60 requests per minute per client, login allows 10 per 15 minutes per client and 30 per 15 minutes per email. Rejections return HTTP 429 with `Retry-After`. A missing rate-limit secret or database failure fails closed.
+
+On Vercel, the application uses the platform's `x-vercel-forwarded-for` header. Outside Vercel it uses a shared bucket and ignores caller-supplied forwarding headers. Configure trusted ingress before using per-client identities on another hosting platform. Counters use HMAC keys and do not store raw IP addresses or emails. Expired buckets can be removed periodically with a reviewed database maintenance job using `DELETE FROM "RateLimitBucket" WHERE "expiresAt" < (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')`.
+
+Testing tools are disabled by default. Set `TEST_TOOLS_ENABLED=true` only in an isolated demonstration or test environment. Both the page and its APIs require an authenticated ADMIN or TESTER. When disabled, the operations are unavailable even to signed-in staff. Payment simulation and retries can alter the connected database. Keep this flag false for real production data. The signed payment webhook remains available independently.
 
 ## API
 
@@ -61,6 +71,7 @@ Allocation creates one outbox record per assignment. Delivery is attempted after
 | GET /api/ops | Staff | Quotas, pending leads and outbox status |
 | POST /api/ops/retry-allocation | Staff | Retry a pending lead by id |
 | POST /api/ops/notifications | Staff | Retry notifications, optionally simulate failure |
+| POST /api/notifications/retry | Admin | Schedule up to three notification retries |
 | POST /api/ops/notification-failure | Staff | Create a test enquiry and simulate its notification failure |
 | POST /api/ops/payment | Staff | Simulate SUCCESS, FAILED, DUPLICATE or INVALID for providerId |
 
@@ -68,7 +79,7 @@ Duplicate enquiries return HTTP 409. Validation errors return 400. Unauthorized 
 
 ## Tests
 
-Run `npm run build` first. Against a disposable, freshly migrated and seeded PostgreSQL database, start the app on port 3100 and set RUN_INTEGRATION=1, ADMIN_EMAIL, ADMIN_PASSWORD and WEBHOOK_SECRET in the test process. Run `npm test`. TEST_BASE_URL overrides the server address. The tests mutate quotas and provider status, so never use a production database.
+Run `npm run build` first. Against a disposable, freshly migrated and seeded PostgreSQL database, start the app and set RUN_INTEGRATION=1, ADMIN_EMAIL, ADMIN_PASSWORD, WEBHOOK_SECRET and the database URLs in the test process. Set RATE_LIMIT_SECRET on both servers to the same random value. The first server needs TEST_TOOLS_ENABLED=true and NOTIFICATION_MODE=development. Set TEST_BASE_URL to its address. Start a second server against the same disposable database and session secret with TEST_TOOLS_ENABLED=false and NOTIFICATION_MODE=smtp, using SMTP_HOST=127.0.0.1, SMTP_FROM=test@example.com and SMTP_PORT set to an unused local port. Set TEST_DISABLED_BASE_URL and TEST_SMTP_PORT to match. Run `npm test`. The suite starts a temporary SMTP fixture on that port and mutates quotas and provider status, so never use a production database.
 
 The integration suite covers authentication, duplicate submission, all service rules, rotation, twenty concurrent requests, mandatory inactivity, competition for the final slot, signed and duplicate payments, failed payments, notification retry and dashboard data refresh.
 
@@ -99,6 +110,8 @@ Deployment requires explicit approval. The build generates Prisma Client and bui
 | `DATABASE_URL` | Yes | PostgreSQL application URL, preferably pooled |
 | `DIRECT_URL` | Yes | Direct URL for the same database, used by Prisma migrations |
 | `SESSION_SECRET` | Yes | Random session signing secret, at least 32 characters |
+| `RATE_LIMIT_SECRET` | Yes | Separate random HMAC secret, at least 32 characters |
+| `TEST_TOOLS_ENABLED` | No | Defaults to false. Enable only for isolated testing |
 | `WEBHOOK_SECRET` | Yes | Separate random HMAC secret shared with the payment sender |
 | `ADMIN_EMAIL` | Seed only | Initial staff email |
 | `ADMIN_PASSWORD` | Seed only | Initial staff password, at least 12 characters |
@@ -117,6 +130,8 @@ Use secret management for all credentials. Do not commit `.env` files. Seed cred
 - [ ] Configure secrets and SMTP, and replace placeholder provider addresses.
 - [ ] Apply migrations and seed only after explicit approval.
 - [ ] Restrict access to staff testing tools. Their simulations modify the connected database.
+- [ ] Set TEST_TOOLS_ENABLED=false for production and use a separate database for demonstrations.
+- [ ] Configure RATE_LIMIT_SECRET and monitor 429 responses and expired counter growth.
 - [ ] Review rate limiting for public enquiry and login endpoints before public traffic.
 - [ ] Deploy and verify the actual URLs and dashboard updates.
 - [ ] Monitor errors and notification failures.

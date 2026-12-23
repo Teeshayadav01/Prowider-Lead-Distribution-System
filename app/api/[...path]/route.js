@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { db, month } from '@/lib/db';
@@ -7,9 +7,20 @@ import { submitLead, retryPendingAllocation } from '@/lib/allocation';
 import { deliverNotifications } from '@/lib/notifications';
 import { subscribe, validSignature, processPayment, signature } from '@/lib/payments';
 import { randomUUID, randomInt } from 'node:crypto';
+import { requestLimit, consumeLimit } from '@/lib/rate-limit';
+import { testToolsEnabled } from '@/lib/test-access';
 export const runtime='nodejs';
 export const dynamic='force-dynamic';
 const json=(data,status=200)=>NextResponse.json(data,{status,headers:{'Cache-Control':'no-store'}});
+function limited(result) {
+  return NextResponse.json({error:'Too many requests. Please try again later.'},{status:429,headers:{'Cache-Control':'no-store','Retry-After':String(result.retryAfter)}});
+}
+function notifyAfterResponse(leadId) {
+  after(async()=>{
+    try { await deliverNotifications({leadId}); }
+    catch { console.error('Notification delivery deferred for retry'); }
+  });
+}
 async function handle(req,ctx) {
   const path=(await ctx.params).path.join('/');
   const method=req.method;
@@ -20,7 +31,11 @@ async function handle(req,ctx) {
       if (origin && new URL(origin).host!==req.headers.get('host')) return json({error:'Invalid origin'},403);
     }
     if (method==='POST' && path==='login') {
+      const ipLimit=await requestLimit(req,'login');
+      if (!ipLimit.allowed) return limited(ipLimit);
       const data=z.object({email:z.string().email(),password:z.string().min(1).max(200)}).parse(await req.json());
+      const accountLimit=await consumeLimit('login-account',data.email.toLowerCase(),30,900);
+      if (!accountLimit.allowed) return limited(accountLimit);
       const user=await db.user.findUnique({where:{email:data.email.toLowerCase()}});
       if (!user || !['ADMIN','TESTER'].includes(user.role) || !await bcrypt.compare(data.password,user.passwordHash)) return json({error:'Invalid credentials'},401);
       const res=json({ok:true});
@@ -28,9 +43,10 @@ async function handle(req,ctx) {
       return res;
     }
     if (method==='POST' && path==='leads') {
+      const limit=await requestLimit(req,'enquiry');
+      if (!limit.allowed) return limited(limit);
       const result=await submitLead(await req.json());
-      // Delivery is best effort. The durable outbox remains available for retry.
-      try { await deliverNotifications(); } catch {}
+      if (result.status==='ALLOCATED') notifyAfterResponse(result.id);
       return json(result,201);
     }
     if (method==='POST' && path==='webhook/payment-success') {
@@ -40,8 +56,16 @@ async function handle(req,ctx) {
     }
     const user=await currentUser();
     if (!user) return json({error:'Authentication required'},401);
+    if ((path==='ops' || path.startsWith('ops/')) && !testToolsEnabled()) return json({error:'Not found'},404);
     if (method==='POST' && path==='logout') {
       const res=json({ok:true});res.cookies.set('prowider_session','',{...sessionOptions,maxAge:0});return res;
+    }
+    if (path==='notifications/retry') {
+      if (user.role!=='ADMIN') return json({error:'Forbidden'},403);
+      if (method==='POST') {
+        after(async()=>{try { await deliverNotifications({limit:3}); } catch { console.error('Notification retry failed'); }});
+        return json({status:'Retry scheduled'},202);
+      }
     }
     if (method==='GET' && path==='dashboard') {
       const params=new URL(req.url).searchParams;
@@ -85,7 +109,7 @@ async function handle(req,ctx) {
     if (method==='POST' && path==='ops/retry-allocation') {
       const {id}=z.object({id:z.string().min(1)}).parse(await req.json());
       const result=await retryPendingAllocation(id);
-      try { await deliverNotifications(); } catch {}
+      if (result.status==='ALLOCATED') notifyAfterResponse(result.id);
       return json(result);
     }
     if (method==='POST' && path==='ops/notifications') {
